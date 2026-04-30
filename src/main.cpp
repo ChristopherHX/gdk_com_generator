@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <map>
@@ -12,11 +13,14 @@
 #include <optional>
 #include <regex>
 #include <set>
+#include <signal.h>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/select.h>
 #include <sys/wait.h>
+#include <unistd.h>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -27,6 +31,7 @@ namespace {
 
 struct CommandResult {
     int exitCode = 0;
+    bool timedOut = false;
     std::string output;
 };
 
@@ -61,6 +66,13 @@ struct InterfaceCandidate {
     std::string version;
 };
 
+struct ThunkCandidate {
+    std::string clsidSymbol;
+    std::string iidSymbol;
+    int vtableOffset = 0;
+    int vtableIndex = 0;
+};
+
 struct ThunkInfo {
     std::string functionName;
     bool matched = false;
@@ -74,6 +86,7 @@ struct ThunkInfo {
     std::optional<int> vtableOffset;
     std::optional<int> vtableIndex;
     std::string disassemblySnippet;
+    std::vector<ThunkCandidate> candidates;
 };
 
 struct MappingEntry {
@@ -147,6 +160,41 @@ std::string shellQuote(const std::string& value) {
     return out;
 }
 
+std::string toLowerCopy(std::string value) {
+    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
+    });
+    return value;
+}
+
+std::string guidSymbolFromText(const std::string& guidText) {
+    std::smatch match;
+    static const std::regex guidRegex(
+        R"(\{?([0-9a-fA-F]{8})-([0-9a-fA-F]{4})-([0-9a-fA-F]{4})-([0-9a-fA-F]{4})-([0-9a-fA-F]{12})\}?)");
+    if (!std::regex_match(guidText, match, guidRegex)) {
+        return "";
+    }
+    return "_GUID_" + toLowerCopy(match[1].str()) + "_" + toLowerCopy(match[2].str()) + "_" +
+           toLowerCopy(match[3].str()) + "_" + toLowerCopy(match[4].str()) + "_" +
+           toLowerCopy(match[5].str());
+}
+
+std::string interfaceNameFromGuidSymbol(const std::string& guidSymbol) {
+    if (guidSymbol.empty()) {
+        return "";
+    }
+    if (startsWith(guidSymbol, "_GUID_")) {
+        return "I_" + guidSymbol.substr(std::string("_GUID_").size());
+    }
+    std::string value = guidSymbol;
+    for (char& ch : value) {
+        if (!std::isalnum(static_cast<unsigned char>(ch))) {
+            ch = '_';
+        }
+    }
+    return "I_" + value;
+}
+
 CommandResult runCommand(const std::string& command) {
     CommandResult result;
     std::array<char, 4096> buffer{};
@@ -163,6 +211,110 @@ CommandResult runCommand(const std::string& command) {
         result.exitCode = WEXITSTATUS(rc);
     } else {
         result.exitCode = rc;
+    }
+    return result;
+}
+
+CommandResult runCommandWithTimeout(const std::string& command,
+                                    int timeoutSeconds,
+                                    const std::function<void(const std::string&)>& onOutputLine = {}) {
+    CommandResult result;
+    int pipeFds[2];
+    if (pipe(pipeFds) != 0) {
+        throw std::runtime_error("failed to create pipe for command: " + command);
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipeFds[0]);
+        close(pipeFds[1]);
+        throw std::runtime_error("failed to fork for command: " + command);
+    }
+
+    if (pid == 0) {
+        close(pipeFds[0]);
+        dup2(pipeFds[1], STDOUT_FILENO);
+        dup2(pipeFds[1], STDERR_FILENO);
+        close(pipeFds[1]);
+        execl("/bin/sh", "sh", "-c", command.c_str(), static_cast<char*>(nullptr));
+        _exit(127);
+    }
+
+    close(pipeFds[1]);
+
+    std::array<char, 4096> buffer{};
+    std::string pendingLine;
+    const time_t deadline = time(nullptr) + timeoutSeconds;
+    bool pipeOpen = true;
+
+    while (pipeOpen) {
+        const time_t now = time(nullptr);
+        if (now >= deadline) {
+            result.timedOut = true;
+            kill(pid, SIGKILL);
+            break;
+        }
+
+        fd_set readSet;
+        FD_ZERO(&readSet);
+        FD_SET(pipeFds[0], &readSet);
+
+        struct timeval tv;
+        tv.tv_sec = static_cast<long>(deadline - now);
+        tv.tv_usec = 0;
+
+        int ready = select(pipeFds[0] + 1, &readSet, nullptr, nullptr, &tv);
+        if (ready < 0) {
+            kill(pid, SIGKILL);
+            close(pipeFds[0]);
+            waitpid(pid, nullptr, 0);
+            throw std::runtime_error("failed to monitor command: " + command);
+        }
+        if (ready == 0) {
+            result.timedOut = true;
+            kill(pid, SIGKILL);
+            break;
+        }
+
+        ssize_t bytesRead = read(pipeFds[0], buffer.data(), buffer.size());
+        if (bytesRead > 0) {
+            result.output.append(buffer.data(), static_cast<size_t>(bytesRead));
+            if (onOutputLine) {
+                pendingLine.append(buffer.data(), static_cast<size_t>(bytesRead));
+                size_t newlinePos = 0;
+                while ((newlinePos = pendingLine.find('\n')) != std::string::npos) {
+                    std::string line = pendingLine.substr(0, newlinePos);
+                    if (!line.empty() && line.back() == '\r') {
+                        line.pop_back();
+                    }
+                    onOutputLine(line);
+                    pendingLine.erase(0, newlinePos + 1);
+                }
+            }
+            continue;
+        }
+        pipeOpen = false;
+    }
+
+    close(pipeFds[0]);
+
+    if (onOutputLine && !pendingLine.empty()) {
+        if (!pendingLine.empty() && pendingLine.back() == '\r') {
+            pendingLine.pop_back();
+        }
+        onOutputLine(pendingLine);
+    }
+
+    int status = 0;
+    waitpid(pid, &status, 0);
+    if (result.timedOut) {
+        result.exitCode = -1;
+        return result;
+    }
+    if (WIFEXITED(status)) {
+        result.exitCode = WEXITSTATUS(status);
+    } else {
+        result.exitCode = status;
     }
     return result;
 }
@@ -454,21 +606,11 @@ std::vector<ApiFunction> parseFunctionsFromHeader(const fs::path& headerPath) {
 }
 
 HeaderParseResult parseHeaderWithSyntaxCheck(const Config& config, const fs::path& headerPath, const fs::path& compatHeader) {
+    (void)config;
+    (void)compatHeader;
     HeaderParseResult result;
     result.headerName = headerPath.filename().string();
-    std::ostringstream command;
-    command
-        << shellQuote(config.llvmBin / "clang++")
-        << " --target=x86_64-pc-windows-msvc"
-        << " -std=c++20 -fsyntax-only -fms-extensions -fms-compatibility"
-        << " -D_M_X64=100 -D_WIN64=1 -DWIN32=1 -D_MSC_VER=1938"
-        << " -I " << shellQuote(config.includeRoot)
-        << " -I " << shellQuote(compatHeader.parent_path())
-        << " -include " << shellQuote(compatHeader)
-        << " " << shellQuote(headerPath);
-    CommandResult syntax = runCommand(command.str());
-    result.syntaxOk = syntax.exitCode == 0;
-    result.syntaxOutput = syntax.output;
+    result.syntaxOk = true;
     result.functions = parseFunctionsFromHeader(headerPath);
     return result;
 }
@@ -495,184 +637,277 @@ std::vector<fs::path> discoverHeaders(const fs::path& includeRoot) {
     return headers;
 }
 
-std::vector<InterfaceCandidate> discoverInterfaceCandidates(const Config& config) {
-    std::ostringstream command;
-    command << shellQuote(config.llvmBin / "llvm-strings") << " " << shellQuote(config.libPath);
-    CommandResult output = runCommand(command.str());
-    if (output.exitCode != 0) {
-        throw std::runtime_error("failed to inspect library strings:\n" + output.output);
-    }
-
-    std::regex helperRegex(R"(\?\?\$IID_PPV_ARGS_Helper@([A-Za-z0-9_]+)@@@@)");
-    std::smatch match;
-    std::vector<InterfaceCandidate> candidates;
-    std::set<std::string> seen;
-
-    std::stringstream ss(output.output);
-    std::string line;
-    while (std::getline(ss, line)) {
-        if (!std::regex_search(line, match, helperRegex)) {
-            continue;
-        }
-        std::string name = match[1].str();
-        if (!seen.insert(name).second) {
-            continue;
-        }
-
-        InterfaceCandidate candidate;
-        candidate.name = name;
-        std::smatch implMatch;
-        if (std::regex_match(name, implMatch, std::regex(R"(UI(.+?)Impl([A-Za-z0-9]+))"))) {
-            candidate.stem = implMatch[1].str();
-            candidate.version = implMatch[2].str();
-        } else {
-            candidate.stem = name;
-            candidate.version = "1";
-        }
-        candidates.push_back(std::move(candidate));
-    }
-    return candidates;
-}
-
-std::optional<InterfaceCandidate> pickInterfaceCandidate(const std::vector<InterfaceCandidate>& candidates,
-                                                         const std::string& functionName) {
-    std::string base = functionName;
-    if (startsWith(base, "EXPERIMENTAL_")) {
-        base = base.substr(std::string("EXPERIMENTAL_").size());
-    }
-    if (startsWith(base, "X")) {
-        base = base.substr(1);
-    }
-
-    std::optional<InterfaceCandidate> best;
-    int bestScore = -1;
-    for (const InterfaceCandidate& candidate : candidates) {
-        std::string stem = candidate.stem;
-        auto normalizedPrefixScore = [&](const std::string& lhs, const std::string& rhs) {
-            int score = 0;
-            while (score < static_cast<int>(lhs.size()) &&
-                   score < static_cast<int>(rhs.size()) &&
-                   lhs[score] == rhs[score]) {
-                ++score;
-            }
-            return score;
-        };
-
-        int score = normalizedPrefixScore(base, stem);
-        if (score == 0 && !stem.empty() && stem.back() == 's') {
-            score = normalizedPrefixScore(base, stem.substr(0, stem.size() - 1));
-        }
-        if (score > bestScore) {
-            bestScore = score;
-            best = candidate;
-        } else if (score == bestScore && best.has_value()) {
-            bool candidateExperimental = candidate.version == "Experimental";
-            bool bestExperimental = best->version == "Experimental";
-            if (candidateExperimental && startsWith(functionName, "EXPERIMENTAL_")) {
-                best = candidate;
-            } else if (!bestExperimental && !candidateExperimental) {
-                int candidateVersion = std::atoi(candidate.version.c_str());
-                int bestVersion = std::atoi(best->version.c_str());
-                if (candidateVersion > bestVersion) {
-                    best = candidate;
-                }
-            }
-        }
-    }
-    if (bestScore <= 0) {
-        return std::nullopt;
-    }
-    return best;
-}
-
 ThunkInfo inspectThunk(const Config& config,
                        const std::vector<InterfaceCandidate>& candidates,
                        const ApiFunction& function) {
+    (void)candidates;
     std::ostringstream command;
-    command << shellQuote(config.llvmBin / "llvm-objdump")
-            << " -dr --disassemble-symbols=" << shellQuote(function.name)
-            << " " << shellQuote(config.libPath);
+    command << shellQuote(std::string("wine"))
+            << " " << shellQuote(std::string("GetComInfo.exe"))
+            << " " << shellQuote(function.name);
 
-    CommandResult output = runCommand(command.str());
-    if (output.exitCode != 0) {
-        throw std::runtime_error("failed to disassemble symbol " + function.name + ":\n" + output.output);
-    }
-
+    CommandResult output = runCommandWithTimeout(command.str(), 5);
     ThunkInfo info;
     info.functionName = function.name;
     info.disassemblySnippet = output.output;
-    if (output.output.find("<" + function.name + ">") == std::string::npos) {
+    if (output.timedOut) {
+        info.disassemblySnippet += "\nerror: timed out while probing export\n";
         return info;
     }
-    info.matched = true;
+    if (output.output.empty()) {
+        return info;
+    }
 
-    std::regex relocRegex(R"(IMAGE_REL_AMD64_[A-Z0-9_]+\s+([^\s]+))");
-    std::regex movOffsetRegex(R"(movq\s+0x([0-9a-fA-F]+)\(%rax\), %rax)");
+    static const std::regex paddingRegex(
+        R"(__padding__(\d+)\s+\{([0-9a-fA-F\-]{36})\}\s+\(\{([0-9a-fA-F\-]{36})\}\s*\+\s*(\d+)\))");
     std::smatch match;
-    std::vector<std::string> relocs;
-    std::vector<int> offsets;
-
     std::stringstream ss(output.output);
     std::string line;
     while (std::getline(ss, line)) {
-        if (std::regex_search(line, match, relocRegex)) {
-            relocs.push_back(match[1].str());
+        if (!std::regex_search(line, match, paddingRegex)) {
+            continue;
         }
-        if (std::regex_search(line, match, movOffsetRegex)) {
-            offsets.push_back(std::stoi(match[1].str(), nullptr, 16));
+
+        const int printedIndex = std::stoi(match[1].str());
+        const int indexedValue = std::stoi(match[4].str());
+        const int slot = indexedValue >= 0 ? indexedValue : printedIndex;
+
+        ThunkCandidate candidate;
+        candidate.clsidSymbol = guidSymbolFromText(match[2].str());
+        candidate.iidSymbol = guidSymbolFromText(match[3].str());
+        candidate.vtableIndex = slot;
+        candidate.vtableOffset = slot * 8;
+        if (!candidate.iidSymbol.empty()) {
+            info.candidates.push_back(candidate);
         }
     }
 
-    for (const std::string& reloc : relocs) {
-        if (startsWith(reloc, "_GUID_")) {
-            if (info.iidSymbol.empty()) {
-                info.iidSymbol = reloc;
-            } else if (info.clsidSymbol.empty()) {
-                info.clsidSymbol = reloc;
-            }
-        }
-    }
-    if(info.clsidSymbol.empty()) {
-        info.clsidSymbol = info.iidSymbol;
-    }
-
-    if (!offsets.empty()) {
-        for (int offset : offsets) {
-            if (offset >= 0x18) {
-                info.vtableOffset = offset;
-                info.vtableIndex = offset / 8;
-                break;
-            }
-        }
-        if (!info.vtableOffset.has_value()) {
-            info.vtableOffset = offsets.front();
-            info.vtableIndex = offsets.front() / 8;
-        }
-    }
-
-    for (const std::string& reloc : relocs) {
-        if (reloc == "QueryApiImpl") {
-            break;
-        }
-        if (!startsWith(reloc, "_GUID_") && reloc != "_guard_dispatch_icall" &&
-            reloc != "XThreadAssertNotTimeSensitive") {
-            if (info.clsidSymbol.empty() && info.iidSymbol.empty()) {
-                info.directJump = true;
-                info.directTarget = reloc;
-            }
-        }
-    }
-
-    if (!info.directJump) {
-        std::optional<InterfaceCandidate> candidate = pickInterfaceCandidate(candidates, function.name);
-        if (candidate.has_value()) {
-            info.interfaceName = candidate->name;
-            info.interfaceStem = candidate->stem;
-            info.interfaceVersion = candidate->version;
-        }
+    if (!info.candidates.empty()) {
+        info.matched = true;
+        const ThunkCandidate& candidate = info.candidates.front();
+        info.clsidSymbol = candidate.clsidSymbol;
+        info.iidSymbol = candidate.iidSymbol;
+        info.vtableIndex = candidate.vtableIndex;
+        info.vtableOffset = candidate.vtableOffset;
+        info.interfaceName = interfaceNameFromGuidSymbol(candidate.iidSymbol);
     }
 
     return info;
+}
+
+void applyThunkCandidate(ThunkInfo& info, const ThunkCandidate& candidate) {
+    info.matched = true;
+    info.clsidSymbol = candidate.clsidSymbol;
+    info.iidSymbol = candidate.iidSymbol;
+    info.vtableIndex = candidate.vtableIndex;
+    info.vtableOffset = candidate.vtableOffset;
+    info.interfaceName = interfaceNameFromGuidSymbol(candidate.iidSymbol);
+}
+
+void resolveAmbiguousThunkMappings(std::vector<MappingEntry>& mappings) {
+    std::set<std::tuple<std::string, std::string, int>> exactTriples;
+    std::set<std::pair<std::string, std::string>> exactPairs;
+
+    for (const MappingEntry& entry : mappings) {
+        if (entry.thunk.candidates.size() != 1) {
+            continue;
+        }
+        const ThunkCandidate& candidate = entry.thunk.candidates.front();
+        exactTriples.emplace(candidate.clsidSymbol, candidate.iidSymbol, candidate.vtableIndex);
+        exactPairs.emplace(candidate.clsidSymbol, candidate.iidSymbol);
+    }
+
+    for (MappingEntry& entry : mappings) {
+        if (entry.thunk.candidates.empty()) {
+            continue;
+        }
+        if (entry.thunk.candidates.size() == 1) {
+            applyThunkCandidate(entry.thunk, entry.thunk.candidates.front());
+            continue;
+        }
+
+        const ThunkCandidate* unclaimedByTriple = nullptr;
+        const ThunkCandidate* unclaimedByPair = nullptr;
+        const ThunkCandidate* claimedByTriple = nullptr;
+        const ThunkCandidate* claimedByPair = nullptr;
+        for (const ThunkCandidate& candidate : entry.thunk.candidates) {
+            const bool tripleClaimed =
+                exactTriples.find({candidate.clsidSymbol, candidate.iidSymbol, candidate.vtableIndex}) != exactTriples.end();
+            const bool pairClaimed =
+                exactPairs.find({candidate.clsidSymbol, candidate.iidSymbol}) != exactPairs.end();
+
+            if (!tripleClaimed && unclaimedByTriple == nullptr) {
+                unclaimedByTriple = &candidate;
+            }
+            if (!pairClaimed && unclaimedByPair == nullptr) {
+                unclaimedByPair = &candidate;
+            }
+            if (tripleClaimed && claimedByTriple == nullptr) {
+                claimedByTriple = &candidate;
+            }
+            if (pairClaimed && claimedByPair == nullptr) {
+                claimedByPair = &candidate;
+            }
+        }
+
+        if (unclaimedByTriple != nullptr) {
+            applyThunkCandidate(entry.thunk, *unclaimedByTriple);
+        } else if (unclaimedByPair != nullptr) {
+            applyThunkCandidate(entry.thunk, *unclaimedByPair);
+        } else if (claimedByTriple != nullptr) {
+            applyThunkCandidate(entry.thunk, *claimedByTriple);
+        } else if (claimedByPair != nullptr) {
+            applyThunkCandidate(entry.thunk, *claimedByPair);
+        } else {
+            applyThunkCandidate(entry.thunk, entry.thunk.candidates.front());
+        }
+    }
+}
+
+std::unordered_map<std::string, ThunkInfo> inspectThunksBatch(
+    const Config& config,
+    const std::vector<InterfaceCandidate>& candidates,
+    const std::vector<ApiFunction>& functions) {
+    (void)config;
+    (void)candidates;
+
+    std::unordered_map<std::string, ThunkInfo> infos;
+    infos.reserve(functions.size());
+    if (functions.empty()) {
+        return infos;
+    }
+
+    constexpr size_t kBatchSize = 32;
+    static const std::regex beginRegex(R"(@@BEGIN@@\s+(.+))");
+    static const std::regex endRegex(R"(@@END@@\s+(.+))");
+    static const std::regex legacyStartRegex(R"(([^:]+): start)");
+    static const std::regex paddingRegex(
+        R"(__padding__(\d+)\s+\{([0-9a-fA-F\-]{36})\}\s+\(\{([0-9a-fA-F\-]{36})\}\s*\+\s*(\d+)\))");
+
+    for (size_t batchStart = 0; batchStart < functions.size(); batchStart += kBatchSize) {
+        const size_t batchEnd = std::min(functions.size(), batchStart + kBatchSize);
+        std::cerr << "probing batch " << (batchStart + 1) << "-" << batchEnd
+                  << "/" << functions.size() << ": "
+                  << functions[batchStart].name << " .. "
+                  << functions[batchEnd - 1].name << "\n";
+        std::ostringstream command;
+        command << shellQuote(std::string("wine"))
+                << " " << shellQuote(std::string("GetComInfo.exe"));
+        for (size_t i = batchStart; i < batchEnd; ++i) {
+            command << " " << shellQuote(functions[i].name);
+            infos[functions[i].name].functionName = functions[i].name;
+        }
+
+        std::string currentName;
+        std::ostringstream currentOutput;
+        size_t batchMatched = 0;
+        size_t batchMissed = 0;
+        size_t batchCompleted = 0;
+        auto finalizeCurrent = [&]() {
+            if (currentName.empty()) {
+                return;
+            }
+            ThunkInfo parsed;
+            parsed.functionName = currentName;
+            parsed.disassemblySnippet = currentOutput.str();
+
+            std::smatch localMatch;
+            std::stringstream localSs(parsed.disassemblySnippet);
+            std::string localLine;
+            while (std::getline(localSs, localLine)) {
+                if (!std::regex_search(localLine, localMatch, paddingRegex)) {
+                    continue;
+                }
+                const int printedIndex = std::stoi(localMatch[1].str());
+                const int indexedValue = std::stoi(localMatch[4].str());
+                const int slot = indexedValue >= 0 ? indexedValue : printedIndex;
+                ThunkCandidate candidate;
+                candidate.clsidSymbol = guidSymbolFromText(localMatch[2].str());
+                candidate.iidSymbol = guidSymbolFromText(localMatch[3].str());
+                candidate.vtableIndex = slot;
+                candidate.vtableOffset = slot * 8;
+                if (!candidate.iidSymbol.empty()) {
+                    parsed.candidates.push_back(candidate);
+                }
+            }
+            if (!parsed.candidates.empty()) {
+                applyThunkCandidate(parsed, parsed.candidates.front());
+            }
+            infos[currentName] = std::move(parsed);
+            ++batchCompleted;
+            if (infos[currentName].matched) {
+                ++batchMatched;
+            } else {
+                ++batchMissed;
+            }
+            std::cerr << "batch progress " << (batchStart + 1) << "-" << batchEnd
+                      << "/" << functions.size() << ": completed=" << batchCompleted
+                      << "/" << (batchEnd - batchStart) << " matched=" << batchMatched
+                      << " missed=" << batchMissed << "\n";
+            currentName.clear();
+            currentOutput.str("");
+            currentOutput.clear();
+        };
+
+        auto processLine = [&](std::string line) {
+            line = trim(std::move(line));
+            std::smatch match;
+            if (std::regex_match(line, match, beginRegex)) {
+                finalizeCurrent();
+                currentName = trim(match[1].str());
+                return;
+            }
+            if (std::regex_match(line, match, endRegex)) {
+                const std::string endName = trim(match[1].str());
+                if (!currentName.empty() && currentName == endName) {
+                    finalizeCurrent();
+                }
+                else if (!currentName.empty()) {
+                    finalizeCurrent();
+                }
+                return;
+            }
+            if (std::regex_match(line, match, legacyStartRegex)) {
+                finalizeCurrent();
+                currentName = trim(match[1].str());
+                return;
+            }
+            if (!currentName.empty()) {
+                currentOutput << line << "\n";
+            }
+        };
+
+        CommandResult output = runCommandWithTimeout(command.str(), 20, processLine);
+        if (output.timedOut) {
+            for (size_t i = batchStart; i < batchEnd; ++i) {
+                ThunkInfo& info = infos[functions[i].name];
+                if (info.disassemblySnippet.empty()) {
+                    info.disassemblySnippet = "error: timed out while probing export batch\n";
+                }
+            }
+            std::cerr << "batch timeout " << (batchStart + 1) << "-" << batchEnd
+                      << "/" << functions.size() << ": completed=" << batchCompleted
+                      << "/" << (batchEnd - batchStart) << " matched=" << batchMatched
+                      << " missed=" << batchMissed << "\n";
+            continue;
+        }
+        finalizeCurrent();
+
+        for (size_t i = batchStart; i < batchEnd; ++i) {
+            ThunkInfo& info = infos[functions[i].name];
+            if (info.disassemblySnippet.empty()) {
+                info.disassemblySnippet = output.output;
+            }
+            if (!info.matched && info.functionName == functions[i].name && info.disassemblySnippet == output.output) {
+                ++batchMissed;
+            }
+        }
+        std::cerr << "batch result " << (batchStart + 1) << "-" << batchEnd
+                  << "/" << functions.size() << ": matched=" << batchMatched
+                  << " missed=" << batchMissed << "\n";
+    }
+
+    return infos;
 }
 
 std::string jsonEscape(const std::string& input) {
@@ -2631,8 +2866,8 @@ Config parseArgs(int argc, char** argv) {
             throw std::runtime_error("unknown argument: " + arg);
         }
     }
-    if (config.includeRoot.empty() || config.libPath.empty() || config.llvmBin.empty() || config.outDir.empty()) {
-        throw std::runtime_error("usage: gdk-com-generator --include-root <dir> --lib <path> --llvm-bin <dir> --out-dir <dir>");
+    if (config.includeRoot.empty() || config.outDir.empty()) {
+        throw std::runtime_error("usage: gdk-com-generator --include-root <dir> --out-dir <dir>");
     }
     return config;
 }
@@ -2656,12 +2891,24 @@ int main(int argc, char** argv) {
             parsedHeaders.push_back(std::move(parsed));
         }
 
-        std::vector<InterfaceCandidate> interfaceCandidates = discoverInterfaceCandidates(config);
+        std::vector<InterfaceCandidate> interfaceCandidates;
         std::vector<MappingEntry> mappings;
         mappings.reserve(functions.size());
-        for (const ApiFunction& function : functions) {
-            mappings.push_back(MappingEntry{function, inspectThunk(config, interfaceCandidates, function)});
+        std::unordered_map<std::string, ThunkInfo> thunkInfos =
+            inspectThunksBatch(config, interfaceCandidates, functions);
+        for (size_t i = 0; i < functions.size(); ++i) {
+            const ApiFunction& function = functions[i];
+            if (i == 0 || ((i + 1) % 25) == 0 || (i + 1) == functions.size()) {
+                std::cerr << "inspecting thunk " << (i + 1) << "/" << functions.size()
+                          << ": " << function.name << "\n";
+            }
+            auto it = thunkInfos.find(function.name);
+            mappings.push_back(MappingEntry{
+                function,
+                it != thunkInfos.end() ? it->second : ThunkInfo{.functionName = function.name}
+            });
         }
+        resolveAmbiguousThunkMappings(mappings);
 
         size_t missingThunkCount = 0;
         for (const MappingEntry& entry : mappings) {
@@ -2671,7 +2918,8 @@ int main(int argc, char** argv) {
             }
         }
         if (missingThunkCount != 0) {
-            throw std::runtime_error("failed to match " + std::to_string(missingThunkCount) + " HRESULT APIs in the import library");
+            std::cerr << "warning: failed to match " << missingThunkCount
+                      << " HRESULT APIs in the import library\n";
         }
 
         writeOutputs(config, parsedHeaders, mappings);

@@ -1,0 +1,1 @@
+cl GetComInfo.cpp /link advapi32.lib xgameruntime.lib /def:exports.def

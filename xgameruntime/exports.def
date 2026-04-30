@@ -1,0 +1,9 @@
+EXPORTS
+    DllCanUnloadNow
+    InitializeApiImpl
+    InitializeApiImplEx
+    InitializeApiImplEx2
+    QueryApiImpl
+    UninitializeApiImpl
+    XErrorReport
+    DllMain
